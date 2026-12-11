@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dusk Range – VR Target Shooting</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
+<script>
+// ---------- Simple sound effects (no files needed) ----------
+let actx;
+function beep(freq, dur, type = 'square', vol = 0.15) {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = type; o.frequency.value = freq;
+    o.frequency.exponentialRampToValueAtTime(freq * 0.4, actx.currentTime + dur);
+    g.gain.setValueAtTime(vol, actx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + dur);
+    o.connect(g).connect(actx.destination);
+    o.start(); o.stop(actx.currentTime + dur);
+  } catch (e) {}
+}
+
+// ---------- Controller vibration ----------
+function buzz(el, strength = 0.6, ms = 60) {
+  const gp = el && el.components['tracked-controls'] &&
+             el.components['tracked-controls'].controller &&
+             el.components['tracked-controls'].controller.gamepad;
+  if (gp && gp.hapticActuators && gp.hapticActuators[0]) gp.hapticActuators[0].pulse(strength, ms);
+}
+
+// ---------- Game state ----------
+const ROUND_SECONDS = 60, TARGET_COUNT = 5;
+const game = { score: 0, time: ROUND_SECONDS, running: false, timer: null };
+
+function updateHUD() {
+  document.querySelector('#hud').setAttribute('value',
+    `Score: ${game.score}    Time: ${game.time}s`);
+}
+
+function startGame() {
+  game.score = 0; game.time = ROUND_SECONDS; game.running = true;
+  document.querySelector('#startBtn').setAttribute('visible', false);
+  document.querySelector('#startBtn').classList.remove('shootable');
+  document.querySelectorAll('[target-mover]').forEach(t => t.components['target-mover'].respawn());
+  updateHUD(); beep(660, 0.25, 'triangle');
+  clearInterval(game.timer);
+  game.timer = setInterval(() => {
+    game.time--; updateHUD();
+    if (game.time <= 0) endGame();
+  }, 1000);
+}
+
+function endGame() {
+  clearInterval(game.timer); game.running = false;
+  document.querySelectorAll('[target-mover]').forEach(t => t.setAttribute('visible', false));
+  const btn = document.querySelector('#startBtn');
+  btn.setAttribute('visible', true); btn.classList.add('shootable');
+  document.querySelector('#btnText').setAttribute('value', `Final score: ${game.score}\nShoot to play again`);
+  beep(220, 0.6, 'sawtooth');
+}
+
+// ---------- Moving target ----------
+AFRAME.registerComponent('target-mover', {
+  init() {
+    this.el.setAttribute('visible', false);
+    this.el.addEventListener('click', e => this.hit(e));
+  },
+  respawn() {
+    this.baseX = (Math.random() - 0.5) * 12;
+    this.y = 1 + Math.random() * 3;
+    this.z = -6 - Math.random() * 10;
+    this.speed = 0.4 + Math.random() * 1.2;
+    this.range = 1 + Math.random() * 2;
+    this.phase = Math.random() * Math.PI * 2;
+    this.el.object3D.scale.set(1, 1, 1);
+    this.el.setAttribute('visible', true);
+    this.el.classList.add('shootable');
+    this.dying = false;
+  },
+  hit(e) {
+    if (!game.running || this.dying) return;
+    this.dying = true;
+    this.el.classList.remove('shootable');
+    // Farther targets are worth more
+    game.score += Math.round(-this.z / 2);
+    updateHUD();
+    beep(880, 0.15); buzz(e.detail && e.detail.cursorEl, 0.8, 80);
+    this.el.setAttribute('animation', 'property: scale; to: 0 0 0; dur: 180; easing: easeInQuad');
+    setTimeout(() => { this.el.removeAttribute('animation'); if (game.running) this.respawn(); }, 400);
+  },
+  tick(t) {
+    if (this.baseX === undefined) return;
+    const s = t / 1000;
+    this.el.object3D.position.set(
+      this.baseX + Math.sin(s * this.speed + this.phase) * this.range, this.y, this.z);
+  }
+});
+
+// ---------- Trigger feedback (shot sound + small buzz even on a miss) ----------
+AFRAME.registerComponent('gun', {
+  init() {
+    this.el.addEventListener('triggerdown', () => {
+      beep(300, 0.08, 'square', 0.08); buzz(this.el, 0.3, 30);
+    });
+  }
+});
+</script>
+</head>
+<body>
+<a-scene renderer="antialias: true" background="color: #2b3a55" fog="type: linear; color: #2b3a55; near: 15; far: 40">
+
+  <!-- Lighting & range -->
+  <a-entity light="type: hemisphere; color: #ffd9b0; groundColor: #3a2f4a; intensity: 0.9"></a-entity>
+  <a-entity light="type: directional; color: #ffb27a; intensity: 0.7" position="-3 4 2"></a-entity>
+  <a-plane rotation="-90 0 0" width="60" height="60" color="#3d4f3a"></a-plane>
+  <a-box position="0 0.5 -1.2" width="3" height="1" depth="0.4" color="#7a5536"></a-box>
+  <a-box position="0 1.5 -20" width="30" height="3" depth="0.5" color="#5c4a6b"></a-box>
+
+  <!-- Player -->
+  <a-entity id="rig">
+    <a-entity camera look-controls wasd-controls position="0 1.6 0">
+      <!-- Desktop fallback: click with the mouse -->
+      <a-entity cursor="rayOrigin: mouse" raycaster="objects: .shootable"></a-entity>
+    </a-entity>
+    <!-- Quest 3 controllers: aim with the laser, fire with the trigger -->
+    <a-entity laser-controls="hand: right" gun
+              raycaster="objects: .shootable; far: 60; lineColor: #ffcf6b; lineOpacity: 0.8"
+              cursor="downEvents: triggerdown; upEvents: triggerup; fuse: false"></a-entity>
+    <a-entity laser-controls="hand: left" gun
+              raycaster="objects: .shootable; far: 60; lineColor: #7fd6ff; lineOpacity: 0.8"
+              cursor="downEvents: triggerdown; upEvents: triggerup; fuse: false"></a-entity>
+  </a-entity>
+
+  <!-- Scoreboard -->
+  <a-text id="hud" value="Score: 0    Time: 60s" align="center" color="#fff4e0"
+          width="8" position="0 4.6 -8"></a-text>
+
+  <!-- Start button: shoot it to begin -->
+  <a-entity id="startBtn" class="shootable" position="0 1.7 -4">
+    <a-box width="2.4" height="0.9" depth="0.15" color="#e8743b"></a-box>
+    <a-text id="btnText" value="Shoot here to start" align="center" color="#fff4e0"
+            width="4" position="0 0 0.09"></a-text>
+  </a-entity>
+
+  <!-- Targets (bullseyes facing the player) -->
+  <a-entity id="targets"></a-entity>
+</a-scene>
+
+<script>
+// Build the targets
+const holder = document.querySelector('#targets');
+for (let i = 0; i < TARGET_COUNT; i++) {
+  const t = document.createElement('a-entity');
+  t.setAttribute('target-mover', '');
+  t.innerHTML = `
+    <a-cylinder radius="0.6" height="0.08" rotation="90 0 0" color="#fff4e0"></a-cylinder>
+    <a-cylinder radius="0.42" height="0.1" rotation="90 0 0" color="#e8743b"></a-cylinder>
+    <a-cylinder radius="0.24" height="0.12" rotation="90 0 0" color="#fff4e0"></a-cylinder>
+    <a-cylinder radius="0.1" height="0.14" rotation="90 0 0" color="#c0392b"></a-cylinder>`;
+  holder.appendChild(t);
+}
+// A-Frame's onclick attribute doesn't fire from raycaster clicks, so wire it here
+document.querySelector('#startBtn').addEventListener('click', () => { if (!game.running) startGame(); });
+</script>
+</body>
+</html>
