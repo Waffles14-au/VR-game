@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Neon Range – VR Target Shooting</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
+<script>
+// ================= PROCEDURAL CANVAS TEXTURES =================
+const TEX = {};
+function makeTex(name, w, h, draw) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h); TEX[name] = c;
+}
+function hexPath(g, x, y, r) {
+  g.beginPath();
+  for (let i = 0; i < 6; i++) { const a = Math.PI / 3 * i; g[i ? 'lineTo' : 'moveTo'](x + r * Math.cos(a), y + r * Math.sin(a)); }
+  g.closePath();
+}
+// Dark metallic hex floor (tiles seamlessly: 4 hex columns x 7 rows)
+makeTex('floor', 384, 388, (g, w, h) => {
+  g.fillStyle = '#0a0f16'; g.fillRect(0, 0, w, h);
+  const r = 32, hh = h / 7;
+  for (let col = -1; col <= 8; col++) for (let row = -1; row <= 8; row++) {
+    const x = col * r * 1.5, y = row * hh + (col % 2 ? hh / 2 : 0);
+    hexPath(g, x, y, r - 2);
+    g.fillStyle = Math.random() < 0.08 ? 'rgba(0,220,255,0.10)' : `rgba(255,255,255,${0.02 + Math.random() * 0.03})`;
+    g.fill();
+    g.strokeStyle = '#1e2d40'; g.lineWidth = 3; g.stroke();
+  }
+});
+// Brushed gunmetal
+makeTex('brushed', 256, 256, (g, w, h) => {
+  const gr = g.createLinearGradient(0, 0, 0, h);
+  gr.addColorStop(0, '#2c323b'); gr.addColorStop(0.5, '#4a525e'); gr.addColorStop(1, '#2a2f37');
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 900; i++) {
+    g.fillStyle = `rgba(${Math.random() < 0.5 ? '255,255,255' : '0,0,0'},${Math.random() * 0.08})`;
+    g.fillRect(Math.random() * w, Math.random() * h, 20 + Math.random() * 120, 1);
+  }
+});
+// Carbon fibre weave
+makeTex('carbon', 128, 128, (g, w, h) => {
+  const s = 16;
+  for (let y = 0; y < h; y += s) for (let x = 0; x < w; x += s) {
+    const vert = ((x + y) / s) % 2;
+    const gr = vert ? g.createLinearGradient(x, y, x + s, y) : g.createLinearGradient(x, y, x, y + s);
+    gr.addColorStop(0, '#111418'); gr.addColorStop(0.5, '#2e343c'); gr.addColorStop(1, '#111418');
+    g.fillStyle = gr; g.fillRect(x, y, s, s);
+  }
+});
+// Bullseye: red/white rings, glowing gold centre
+makeTex('bull', 512, 512, (g, w) => {
+  const c = w / 2;
+  [['#14171c', 1], ['#d62839', 0.94], ['#f4f1ea', 0.76], ['#d62839', 0.58], ['#f4f1ea', 0.4], ['#ffb400', 0.22], ['#fff1a8', 0.1]]
+    .forEach(([col, f]) => { g.beginPath(); g.arc(c, c, c * f, 0, Math.PI * 2); g.fillStyle = col; g.fill(); });
+  g.strokeStyle = 'rgba(0,0,0,0.35)'; g.lineWidth = 3;
+  [0.94, 0.76, 0.58, 0.4, 0.22].forEach(f => { g.beginPath(); g.arc(c, c, c * f, 0, Math.PI * 2); g.stroke(); });
+});
+// Sunset / cyberpunk sky gradient (equirectangular, horizon at middle)
+makeTex('sky', 16, 512, (g, w, h) => {
+  const gr = g.createLinearGradient(0, 0, 0, h);
+  [[0, '#03020a'], [0.28, '#160b38'], [0.42, '#5a1a6e'], [0.48, '#d9466f'], [0.5, '#ff8a4c'], [0.52, '#2a1030'], [1, '#040208']]
+    .forEach(([s, c]) => gr.addColorStop(s, c));
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+});
+
+// Applies a canvas texture to an entity's mesh: ctex="src: floor; repeat: 8 8"
+AFRAME.registerComponent('ctex', {
+  schema: { src: { type: 'string' }, repeat: { type: 'vec2', default: { x: 1, y: 1 } } },
+  init() {
+    this.apply = this.apply.bind(this);
+    this.el.addEventListener('object3dset', this.apply);
+    setTimeout(this.apply);
+  },
+  apply() {
+    const m = this.el.getObject3D('mesh');
+    if (!m || !m.material || m.material.map === this.tex) return;
+    this.tex = this.tex || new THREE.CanvasTexture(TEX[this.data.src]);
+    this.tex.wrapS = this.tex.wrapT = THREE.RepeatWrapping;
+    this.tex.repeat.set(this.data.repeat.x, this.data.repeat.y);
+    this.tex.colorSpace = THREE.SRGBColorSpace;
+    this.tex.anisotropy = 8;
+    m.material.map = this.tex;
+    m.material.needsUpdate = true;
+  }
+});
+
+// ================= AUDIO =================
+let actx;
+function tone(freq, endFreq, dur, type, vol) {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    const o = actx.createOscillator(), g = actx.createGain(), t = actx.currentTime;
+    o.type = type; o.frequency.setValueAtTime(freq, t);
+    o.frequency.exponentialRampToValueAtTime(endFreq, t + dur);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g).connect(actx.destination); o.start(); o.stop(t + dur);
+  } catch (e) {}
+}
+const sfx = {
+  pew()   { tone(1600, 180, 0.18, 'sawtooth', 0.12); tone(900, 120, 0.12, 'square', 0.05); },
+  hit()   { tone(880, 1760, 0.12, 'triangle', 0.18); tone(1320, 2640, 0.1, 'sine', 0.08); },
+  start() { tone(440, 880, 0.3, 'triangle', 0.15); },
+  over()  { tone(330, 110, 0.7, 'sawtooth', 0.12); }
+};
+
+// ================= HAPTICS =================
+function buzz(el, strength, ms) {
+  const tc = el && el.components['tracked-controls'];
+  const gp = tc && tc.controller && tc.controller.gamepad;
+  if (!gp) return;
+  if (gp.hapticActuators && gp.hapticActuators[0]) gp.hapticActuators[0].pulse(strength, ms);
+  else if (gp.vibrationActuator) gp.vibrationActuator.playEffect('dual-rumble',
+    { duration: ms, strongMagnitude: strength, weakMagnitude: strength });
+}
+
+// ================= GAME STATE =================
+const ROUND_SECONDS = 60, TARGET_COUNT = 5;
+const game = { score: 0, time: ROUND_SECONDS, running: false, timer: null, shots: 0, hits: 0, combo: 0, best: 0 };
+const $ = s => document.querySelector(s);
+
+function updateHUD() {
+  const acc = game.shots ? Math.round(100 * game.hits / game.shots) : 0;
+  $('#hudScore').setAttribute('value', `${game.score}`);
+  $('#hudTime').setAttribute('value', `${game.time}s`);
+  $('#hudCombo').setAttribute('value', `Combo x${game.combo}   Best x${game.best}`);
+  $('#hudStats').setAttribute('value', `Shots ${game.shots}   Hits ${game.hits}   Accuracy ${acc}%`);
+  $('#hudTime').setAttribute('color', game.running && game.time <= 10 ? '#ff4d6d' : '#7ff6ff');
+}
+function trackShot(hitTarget) {
+  if (!game.running) return;
+  game.shots++;
+  if (hitTarget) { game.hits++; game.combo++; game.best = Math.max(game.best, game.combo); }
+  else game.combo = 0;
+  updateHUD();
+}
+function startGame() {
+  if (game.running) return;
+  Object.assign(game, { score: 0, time: ROUND_SECONDS, running: true, shots: 0, hits: 0, combo: 0, best: 0 });
+  const btn = $('#startBtn');
+  btn.setAttribute('visible', false); btn.classList.remove('shootable');
+  document.querySelectorAll('[target-mover]').forEach(t => t.components['target-mover'].respawn());
+  updateHUD(); sfx.start();
+  clearInterval(game.timer);
+  game.timer = setInterval(() => { game.time--; updateHUD(); if (game.time <= 0) endGame(); }, 1000);
+}
+function endGame() {
+  clearInterval(game.timer); game.running = false;
+  document.querySelectorAll('[target-mover]').forEach(t => { t.setAttribute('visible', false); t.classList.remove('shootable'); });
+  const btn = $('#startBtn');
+  btn.setAttribute('visible', true); btn.classList.add('shootable');
+  $('#btnText').setAttribute('value', `Final score: ${game.score}\nShoot to play again`);
+  updateHUD(); sfx.over();
+}
+function shootElement(el, shooterEl, point) {
+  const root = el && el.closest('.shootable');
+  if (!root) return null;
+  if (root.id === 'startBtn') { startGame(); buzz(shooterEl, 0.8, 80); return 'start'; }
+  const tm = root.components['target-mover'];
+  return tm && tm.hit(shooterEl, point) ? 'target' : null;
+}
+
+// ================= HIT EFFECTS =================
+const sparks = [];
+let sparkGeo;
+function burst(p) {
+  const scene = $('a-scene').object3D;
+  sparkGeo = sparkGeo || new THREE.BoxGeometry(0.045, 0.045, 0.045);
+  for (let i = 0; i < 22; i++) {
+    const m = new THREE.Mesh(sparkGeo, new THREE.MeshBasicMaterial({
+      color: [0xffd34d, 0x7ff6ff, 0xffffff][i % 3], transparent: true, fog: false }));
+    m.position.copy(p);
+    m.userData.v = new THREE.Vector3((Math.random() - 0.5) * 7, Math.random() * 5 + 1, (Math.random() - 0.5) * 7);
+    m.userData.life = 0.6 + Math.random() * 0.3;
+    scene.add(m); sparks.push(m);
+  }
+}
+function popup(p, pts) {
+  const t = document.createElement('a-text');
+  const dist = Math.max(4, -p.z);
+  t.setAttribute('value', `+${pts}`);
+  t.setAttribute('align', 'center');
+  t.setAttribute('color', pts >= 25 ? '#ffd34d' : '#7ff6ff');
+  t.setAttribute('width', 2 + dist * 0.6);
+  t.setAttribute('position', `${p.x} ${p.y + 0.5} ${p.z + 0.3}`);
+  t.setAttribute('animation', `property: position; to: ${p.x} ${p.y + 1.6} ${p.z + 0.3}; dur: 900; easing: easeOutQuad`);
+  t.setAttribute('animation__fade', 'property: text.opacity; from: 1; to: 0; dur: 900; easing: easeInQuad');
+  $('a-scene').appendChild(t);
+  setTimeout(() => t.remove(), 950);
+}
+AFRAME.registerComponent('fx', {
+  tick(t, dt) {
+    const s = dt / 1000;
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const m = sparks[i], u = m.userData;
+      u.life -= s; u.v.y -= 9 * s;
+      m.position.addScaledVector(u.v, s);
+      m.rotation.x += 10 * s; m.rotation.y += 8 * s;
+      m.material.opacity = Math.max(0, u.life / 0.8);
+      m.scale.setScalar(0.4 + u.life);
+      if (u.life <= 0) { m.parent.remove(m); m.material.dispose(); sparks.splice(i, 1); }
+    }
+  }
+});
+
+// ================= HOVER-DRONE TARGET =================
+AFRAME.registerComponent('target-mover', {
+  init() {
+    this.el.setAttribute('visible', false);
+    this.flash = this.el.querySelector('.hit-flash');
+    // Desktop mouse fallback; controller hits come from the blaster component
+    this.el.addEventListener('click', e => {
+      const c = e.detail && e.detail.cursorEl;
+      if (c && c.components['quest-shooter']) return;
+      const p = e.detail && e.detail.intersection && e.detail.intersection.point;
+      trackShot(this.hit(null, p));
+    });
+  },
+  respawn() {
+    Object.assign(this, {
+      baseX: (Math.random() - 0.5) * 12, y: 1.4 + Math.random() * 2.6, z: -6 - Math.random() * 11,
+      speed: 0.4 + Math.random() * 1.1, range: 1 + Math.random() * 2, phase: Math.random() * 6.28, dying: false
+    });
+    this.el.removeAttribute('animation');
+    this.el.object3D.scale.set(1, 1, 1);
+    this.flash.object3D.visible = false;
+    this.el.setAttribute('visible', true);
+    this.el.classList.add('shootable');
+  },
+  hit(shooterEl, point) {
+    if (!game.running || this.dying) return false;
+    this.dying = true;
+    this.el.classList.remove('shootable');
+    const pts = this.z < -11 ? 25 : 10;
+    game.score += pts;
+    const p = point ? point.clone() : this.el.object3D.position.clone();
+    burst(p); popup(p, pts);
+    sfx.hit(); buzz(shooterEl, 1.0, 90);
+    this.flash.object3D.visible = true;
+    setTimeout(() => {
+      this.flash.object3D.visible = false;
+      this.el.setAttribute('animation', 'property: scale; to: 0 0 0; dur: 160; easing: easeInBack');
+    }, 90);
+    setTimeout(() => { if (game.running) this.respawn(); }, 500);
+    return true;
+  },
+  tick(t) {
+    if (this.baseX === undefined) return;
+    const s = t / 1000, o = this.el.object3D;
+    o.position.set(this.baseX + Math.sin(s * this.speed + this.phase) * this.range,
+                   this.y + Math.sin(s * 2.2 + this.phase) * 0.15, this.z);
+    o.rotation.z = Math.cos(s * this.speed + this.phase) * 0.12;   // bank into the strafe
+  }
+});
+
+function buildTarget() {
+  const t = document.createElement('a-entity');
+  const metal = 'metalness: 0.9; roughness: 0.25';
+  let drones = '';
+  [-0.28, 0.28].forEach(x => {
+    drones += `
+      <a-box width="0.04" height="0.14" depth="0.04" position="${x} -0.56 -0.05" material="color: #3a414c; ${metal}"></a-box>
+      <a-cylinder radius="0.07" height="0.1" position="${x} -0.66 -0.05" material="color: #252a32; ${metal}"></a-cylinder>
+      <a-torus radius="0.1" radius-tubular="0.012" rotation="90 0 0" position="${x} -0.73 -0.05"
+               material="shader: flat; color: #00e5ff"
+               animation="property: scale; from: 1 1 1; to: 1.35 1.35 1.35; dir: alternate; loop: true; dur: 350"></a-torus>
+      <a-cone radius-bottom="0.05" radius-top="0.0" height="0.14" rotation="180 0 0" position="${x} -0.8 -0.05"
+              material="shader: flat; color: #7ff6ff; opacity: 0.55; transparent: true"></a-cone>`;
+  });
+  t.setAttribute('target-mover', '');
+  t.setAttribute('shadow', 'cast: true');
+  t.innerHTML = `
+    <a-cylinder radius="0.5" height="0.06" rotation="90 0 0" segments-radial="48"
+                material="roughness: 0.45; metalness: 0.15" ctex="src: bull"></a-cylinder>
+    <a-torus radius="0.52" radius-tubular="0.04" segments-tubular="48" material="color: #9aa3b2; ${metal}"></a-torus>
+    <a-cylinder radius="0.2" height="0.14" rotation="90 0 0" position="0 0 -0.08" material="color: #1c2027; ${metal}"></a-cylinder>
+    <a-cylinder radius="0.08" height="0.02" rotation="90 0 0" position="0 0 -0.16"
+                material="shader: flat; color: #ff2d75"></a-cylinder>
+    <a-cylinder class="hit-flash" radius="0.58" height="0.01" rotation="90 0 0" position="0 0 0.05"
+                material="shader: flat; color: #ffffff; opacity: 0.95; transparent: true" visible="false"></a-cylinder>
+    ${drones}`;
+  return t;
+}
+
+// ================= HOLOGRAPHIC START CONSOLE =================
+// Solid box that glows green/white the moment any laser touches it
+AFRAME.registerComponent('start-console', {
+  init() {
+    this.aimed = false;
+    this.el.addEventListener('raycaster-intersected', () => this.setGlow(true));
+    this.el.addEventListener('raycaster-intersected-cleared', () => this.setGlow(this.isAimed()));
+  },
+  isAimed() {
+    if (!this.el.classList.contains('shootable')) return false;
+    return [...this.el.sceneEl.querySelectorAll('[raycaster]')].some(r => {
+      const rc = r.components.raycaster;
+      return rc && rc.intersectedEls.some(e => e === this.el || this.el.contains(e));
+    });
+  },
+  setGlow(on) {
+    if (on === this.aimed) return;
+    this.aimed = on;
+    this.el.setAttribute('material', on
+      ? { color: '#c8ffd8', emissive: '#39ff88', emissiveIntensity: 1.3, opacity: 1 }
+      : { color: '#0b2f3a', emissive: '#00b8d9', emissiveIntensity: 0.5, opacity: 0.85 });
+    this.el.object3D.scale.setScalar(on ? 1.06 : 1);
+  },
+  tick() { if (this.aimed && !this.isAimed()) this.setGlow(false); }   // safety net
+});
+
+// ================= QUEST BLASTER =================
+// laser-controls points the controller entity ~42° down for UI pointing.
+// The gun is pitched back up 42° so the barrel sits level in a natural pistol grip,
+// and the ray, beam and muzzle all follow that same tilted barrel axis.
+const TILT = THREE.MathUtils.degToRad(42);
+const MODEL_OFFSET = new THREE.Vector3(0, -0.02, -0.04);
+const MUZZLE_LOCAL = { x: 0, y: 0.025, z: -0.3 };            // barrel tip, in gun space
+const MUZZLE = new THREE.Vector3(MUZZLE_LOCAL.x, MUZZLE_LOCAL.y, MUZZLE_LOCAL.z)
+  .applyEuler(new THREE.Euler(TILT, 0, 0)).add(MODEL_OFFSET);  // barrel tip, in controller space
+const AIM_DIR = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(TILT, 0, 0)); // ≈ 0 0.67 -0.74
+const BEAM_MAX = 50;
+
+AFRAME.registerComponent('quest-shooter', {
+  init() {
+    this.recoil = 0;
+    if (!this.el.querySelector('.blaster-model')) buildBlaster(this.el);
+    this.kick = this.el.querySelector('.blaster-kick');
+    this.flash = this.el.querySelector('.muzzle-flash');
+    this.beam = this.el.querySelector('.aim-beam');
+
+    // Ray starts at the muzzle and follows the barrel; default laser line stays hidden.
+    // Re-applied after connect because laser-controls writes its own per-device ray settings.
+    const aim = () => this.el.setAttribute('raycaster', {
+      objects: '.shootable', far: BEAM_MAX, showLine: false,
+      origin: { x: MUZZLE.x, y: MUZZLE.y, z: MUZZLE.z },
+      direction: { x: AIM_DIR.x, y: AIM_DIR.y, z: AIM_DIR.z }
+    });
+    this.el.addEventListener('controllerconnected', () => setTimeout(aim, 50));
+    this.el.addEventListener('controllermodelready', aim);
+    aim();
+
+    this.el.addEventListener('triggerdown', () => this.fire());
+  },
+  fire() {
+    // Instant feedback
+    sfx.pew(); buzz(this.el, 0.5, 40);
+    this.recoil = 1;
+    this.flash.object3D.visible = true;
+    this.flash.object3D.scale.set(1, 1, 1);
+    clearTimeout(this.flashTimer);
+    this.flashTimer = setTimeout(() => { this.flash.object3D.visible = false; }, 70);
+
+    // Read this controller's own ray hits (sorted nearest first) — no click events involved
+    const rc = this.el.components.raycaster;
+    if (!rc) return;
+    rc.refreshObjects(); rc.checkIntersections();
+    const hits = rc.intersections;
+    let result = null;
+    if (hits.length > 0) {
+      for (const h of hits) {
+        let o = h.object;
+        while (o && !o.el) o = o.parent;                  // mesh -> owning entity
+        const target = o && o.el.closest('.shootable');   // child text/border counts too
+        if (!target) continue;
+        result = shootElement(target, this.el, h.point);
+        break;                                            // nearest shootable only
+      }
+    }
+    if (result !== 'start') trackShot(result === 'target');
+  },
+  tick(t, dt) {
+    // Recoil kicks back along the barrel, then settles
+    this.recoil = Math.max(0, this.recoil - dt / 120);
+    const r = this.recoil * this.recoil;
+    this.kick.object3D.position.z = r * 0.06;
+    this.kick.object3D.rotation.x = r * 0.35;
+    if (this.flash.object3D.visible) this.flash.object3D.scale.multiplyScalar(1.15);
+
+    // Muzzle beam stops at whatever the ray is touching
+    const rc = this.el.components.raycaster;
+    const len = rc && rc.intersections.length ? Math.min(rc.intersections[0].distance, BEAM_MAX) : BEAM_MAX;
+    this.beam.object3D.scale.y = Math.max(0.01, len);
+    this.beam.object3D.position.z = MUZZLE_LOCAL.z - len / 2;
+  }
+});
+
+function buildBlaster(controller) {
+  const metal = 'roughness: 0.35; metalness: 0.7';
+  const glow = 'color: #7fe9ff; emissive: #00d9ff; emissiveIntensity: 1';
+  const m = MUZZLE_LOCAL;
+  controller.insertAdjacentHTML('beforeend', `
+    <a-entity class="blaster-model" id="blaster-model-${controller.id || 'hand'}" rotation="42 0 0" position="0 -0.02 -0.04">
+      <a-entity class="blaster-kick">
+        <a-box width="0.05" height="0.06" depth="0.2" position="0 0.02 -0.07" material="${metal}" ctex="src: carbon; repeat: 1 2"></a-box>
+        <a-box width="0.04" height="0.02" depth="0.16" position="0 0.058 -0.09" material="${metal}" ctex="src: brushed"></a-box>
+        <a-box width="0.006" height="0.018" depth="0.012" position="0 0.077 -0.165" material="${glow}"></a-box>
+        <a-box width="0.022" height="0.016" depth="0.01" position="0 0.076 -0.01" material="color: #1a1d23; ${metal}"></a-box>
+        <a-cylinder radius="0.013" height="0.13" rotation="90 0 0" position="0 0.025 -0.225" material="${metal}" ctex="src: brushed"></a-cylinder>
+        <a-cylinder radius="0.018" height="0.008" rotation="90 0 0" position="0 0.025 -0.2" material="shader: flat; color: #00e5ff"></a-cylinder>
+        <a-cylinder radius="0.018" height="0.008" rotation="90 0 0" position="0 0.025 -0.235" material="shader: flat; color: #00e5ff"></a-cylinder>
+        <a-cylinder radius="0.02" height="0.025" rotation="90 0 0" position="0 0.025 -0.29" material="color: #15181d; ${metal}"></a-cylinder>
+        <a-sphere radius="0.022" position="0 0.022 -0.03" segments-width="12" segments-height="8"
+                  material="${glow}; opacity: 0.9"
+                  animation="property: material.emissiveIntensity; from: 1; to: 2; dir: alternate; loop: true; dur: 700"></a-sphere>
+        <a-box width="0.052" height="0.008" depth="0.08" position="0 0.012 -0.1" material="shader: flat; color: #00e5ff"></a-box>
+        <a-box width="0.034" height="0.11" depth="0.042" position="0 -0.045 0.01" rotation="-22 0 0" material="roughness: 0.6; metalness: 0.4" ctex="src: carbon"></a-box>
+        <a-box width="0.008" height="0.006" depth="0.05" position="0 -0.03 -0.05" material="color: #2a2f38; ${metal}"></a-box>
+        <a-box width="0.006" height="0.022" depth="0.006" position="0 -0.015 -0.035" rotation="-15 0 0" material="color: #e8743b"></a-box>
+        <a-sphere class="muzzle-flash" radius="0.03" visible="false" position="${m.x} ${m.y} ${m.z - 0.01}"
+                  material="shader: flat; color: #bff6ff; opacity: 0.9; transparent: true"></a-sphere>
+      </a-entity>
+      <!-- Custom aiming beam straight out of the muzzle along the barrel -->
+      <a-cylinder class="aim-beam" radius="0.0018" height="1" rotation="90 0 0" segments-radial="6"
+                  position="${m.x} ${m.y} ${m.z - BEAM_MAX / 2}"
+                  material="shader: flat; color: #00f0ff; opacity: 0.6; transparent: true; fog: false"></a-cylinder>
+    </a-entity>`);
+}
+</script>
+</head>
+<body>
+<a-scene renderer="antialias: true; colorManagement: true" shadow="type: pcfsoft" fx
+         fog="type: linear; color: #2a1240; near: 25; far: 110">
+
+  <!-- Sky dome & lighting -->
+  <a-sky radius="200" material="shader: flat; fog: false" ctex="src: sky"></a-sky>
+  <a-entity light="type: hemisphere; color: #ffc9a8; groundColor: #1a1030; intensity: 0.7"></a-entity>
+  <a-entity light="type: ambient; color: #3a2d5c; intensity: 0.4"></a-entity>
+
+  <!-- Overhead floodlights -->
+  <a-entity position="0 7 -7">
+    <a-box width="8" height="0.2" depth="0.3" material="roughness: 0.35; metalness: 0.7" ctex="src: brushed; repeat: 6 1"></a-box>
+    <a-box width="1.4" height="0.05" depth="0.5" position="-2 -0.13 0" material="shader: flat; color: #fff6e0"></a-box>
+    <a-box width="1.4" height="0.05" depth="0.5" position="2 -0.13 0" material="shader: flat; color: #fff6e0"></a-box>
+    <a-entity rotation="-80 0 0" light="type: spot; color: #fff2d8; intensity: 1.6; angle: 55; penumbra: 0.6;
+              castShadow: true; shadowMapWidth: 1024; shadowMapHeight: 1024; shadowCameraFar: 30"></a-entity>
+  </a-entity>
+  <a-entity position="0 7 -15">
+    <a-box width="8" height="0.2" depth="0.3" material="roughness: 0.35; metalness: 0.7" ctex="src: brushed; repeat: 6 1"></a-box>
+    <a-box width="1.4" height="0.05" depth="0.5" position="0 -0.13 0" material="shader: flat; color: #fff6e0"></a-box>
+    <a-entity rotation="-85 0 0" light="type: spot; color: #ffd6f0; intensity: 1.2; angle: 60; penumbra: 0.7"></a-entity>
+  </a-entity>
+
+  <!-- Floor, glowing lanes, walls -->
+  <a-plane rotation="-90 0 0" width="80" height="80" shadow="receive: true"
+           material="roughness: 0.35; metalness: 0.7" ctex="src: floor; repeat: 26 26"></a-plane>
+  <a-box position="-3 0.006 -12" width="0.05" height="0.01" depth="22" material="shader: flat; color: #00e5ff"></a-box>
+  <a-box position="0 0.006 -12" width="0.05" height="0.01" depth="22" material="shader: flat; color: #00e5ff"></a-box>
+  <a-box position="3 0.006 -12" width="0.05" height="0.01" depth="22" material="shader: flat; color: #00e5ff"></a-box>
+  <a-box position="0 0.006 -4.5" width="9" height="0.01" depth="0.06" material="shader: flat; color: #ff2d75"></a-box>
+  <a-box position="-10 1.5 -11" width="0.4" height="3" depth="26" shadow="receive: true"
+         material="roughness: 0.35; metalness: 0.7" ctex="src: carbon; repeat: 40 4"></a-box>
+  <a-box position="10 1.5 -11" width="0.4" height="3" depth="26" shadow="receive: true"
+         material="roughness: 0.35; metalness: 0.7" ctex="src: carbon; repeat: 40 4"></a-box>
+  <a-box position="0 2 -24" width="20.4" height="4" depth="0.6" shadow="receive: true"
+         material="roughness: 0.35; metalness: 0.7" ctex="src: brushed; repeat: 8 2"></a-box>
+  <a-box position="0 4.05 -23.7" width="20.4" height="0.08" depth="0.08" material="shader: flat; color: #ff2d75"></a-box>
+  <a-entity id="pillars"></a-entity>
+  <a-entity id="skyline"></a-entity>
+
+  <!-- Shooting counter with holographic HUD -->
+  <a-entity position="0 0 -0.95">
+    <a-box position="0 0.5 0" width="2.6" height="1" depth="0.5" shadow="cast: true; receive: true"
+           material="roughness: 0.35; metalness: 0.7" ctex="src: carbon; repeat: 6 3"></a-box>
+    <a-box position="0 1.02 0" width="2.7" height="0.04" depth="0.56"
+           material="roughness: 0.35; metalness: 0.7" ctex="src: brushed; repeat: 3 1"></a-box>
+    <a-box position="0 0.95 0.255" width="2.6" height="0.02" depth="0.01" material="shader: flat; color: #00e5ff"></a-box>
+    <a-box position="0 0.08 0.255" width="2.6" height="0.02" depth="0.01" material="shader: flat; color: #ff2d75"></a-box>
+    <a-entity position="0 1.28 -0.1" rotation="-20 0 0">
+      <a-plane width="1.5" height="0.5" material="shader: flat; color: #00b8d9; opacity: 0.14; transparent: true; side: double"></a-plane>
+      <a-plane width="1.5" height="0.01" position="0 0.25 0.001" material="shader: flat; color: #7ff6ff"></a-plane>
+      <a-plane width="1.5" height="0.01" position="0 -0.25 0.001" material="shader: flat; color: #7ff6ff"></a-plane>
+      <a-text value="Score" color="#7ff6ff" width="1.4" position="-0.68 0.17 0.01"></a-text>
+      <a-text id="hudScore" value="0" color="#ffffff" width="3.4" position="-0.68 0.04 0.01"></a-text>
+      <a-text value="Time" color="#7ff6ff" width="1.4" align="right" position="0.68 0.17 0.01"></a-text>
+      <a-text id="hudTime" value="60s" color="#7ff6ff" width="3.4" align="right" position="0.68 0.04 0.01"></a-text>
+      <a-text id="hudCombo" value="Combo x0   Best x0" color="#ffd34d" width="1.6" align="center" position="0 -0.1 0.01"></a-text>
+      <a-text id="hudStats" value="Shots 0   Hits 0   Accuracy 0%" color="#c9d6e8" width="1.4" align="center" position="0 -0.19 0.01"></a-text>
+    </a-entity>
+  </a-entity>
+
+  <!-- Player -->
+  <a-entity id="rig">
+    <a-entity camera look-controls wasd-controls position="0 1.6 0">
+      <a-entity cursor="rayOrigin: mouse" raycaster="objects: .shootable; far: 80"></a-entity>
+    </a-entity>
+    <!-- Quest 3 controllers: default mesh and line hidden; quest-shooter handles aim + trigger -->
+    <a-entity id="rightHand" laser-controls="hand: right; model: false"
+              raycaster="objects: .shootable; far: 50; showLine: false" quest-shooter></a-entity>
+    <a-entity id="leftHand" laser-controls="hand: left; model: false"
+              raycaster="objects: .shootable; far: 50; showLine: false" quest-shooter></a-entity>
+  </a-entity>
+
+  <!-- Holographic start console (solid box so the ray always finds it) -->
+  <a-box id="startBtn" class="shootable" start-console visible="true" position="0 1.8 -4"
+         width="2.6" height="1.1" depth="0.12"
+         material="color: #0b2f3a; emissive: #00b8d9; emissiveIntensity: 0.5; opacity: 0.85; transparent: true; roughness: 0.3; metalness: 0.2">
+    <a-entity animation="property: scale; from: 1 1 1; to: 1.03 1.06 1; dir: alternate; loop: true; dur: 800">
+      <a-plane width="2.7" height="0.025" position="0 0.56 0.065" material="shader: flat; color: #7ff6ff"></a-plane>
+      <a-plane width="2.7" height="0.025" position="0 -0.56 0.065" material="shader: flat; color: #7ff6ff"></a-plane>
+      <a-plane width="0.025" height="1.14" position="-1.35 0 0.065" material="shader: flat; color: #7ff6ff"></a-plane>
+      <a-plane width="0.025" height="1.14" position="1.35 0 0.065" material="shader: flat; color: #7ff6ff"></a-plane>
+    </a-entity>
+    <a-text id="btnText" value="Shoot here to start" align="center" color="#ffffff" width="4.5" position="0 0 0.07"></a-text>
+  </a-box>
+
+  <a-entity id="targets"></a-entity>
+</a-scene>
+
+<script>
+// Neon perimeter pillars
+const pillars = $('#pillars');
+[-2, -8, -14, -20].forEach((z, i) => [-9.4, 9.4].forEach(x => {
+  const col = i % 2 ? '#ff2d75' : '#00e5ff';
+  pillars.insertAdjacentHTML('beforeend', `
+    <a-entity position="${x} 0 ${z}">
+      <a-box width="0.5" height="0.3" depth="0.5" position="0 0.15 0" material="roughness: 0.35; metalness: 0.7" ctex="src: brushed"></a-box>
+      <a-cylinder radius="0.09" height="4.2" position="0 2.4 0" material="shader: flat; color: ${col}"></a-cylinder>
+      <a-cylinder radius="0.16" height="4.2" position="0 2.4 0" material="shader: flat; color: ${col}; opacity: 0.18; transparent: true"></a-cylinder>
+    </a-entity>`);
+}));
+
+// Distant mountains and city skyline silhouettes
+const sky = $('#skyline');
+for (let i = 0; i < 14; i++) {
+  const a = -Math.PI / 2 + (i / 13 - 0.5) * 2.6, r = 95 + Math.random() * 15, h = 12 + Math.random() * 16;
+  sky.insertAdjacentHTML('beforeend', `<a-cone radius-bottom="${14 + Math.random() * 10}" radius-top="0" height="${h}" segments-radial="5"
+    position="${Math.cos(a) * r} ${h / 2 - 1} ${Math.sin(a) * r}" material="shader: flat; color: #1c0e33; fog: false"></a-cone>`);
+}
+for (let i = 0; i < 46; i++) {
+  const a = -Math.PI / 2 + (Math.random() - 0.5) * 2.4, r = 55 + Math.random() * 20;
+  const h = 5 + Math.random() * 22, w = 2 + Math.random() * 4;
+  const neon = Math.random() < 0.4 ? (Math.random() < 0.5 ? '#ff2d75' : '#00e5ff') : null;
+  sky.insertAdjacentHTML('beforeend', `
+    <a-entity position="${Math.cos(a) * r} 0 ${Math.sin(a) * r}" rotation="0 ${-a * 57.3 - 90} 0">
+      <a-box width="${w}" height="${h}" depth="${w}" position="0 ${h / 2} 0" material="shader: flat; color: #0c0716; fog: false"></a-box>
+      ${neon ? `<a-box width="${w + 0.1}" height="0.25" depth="${w + 0.1}" position="0 ${h} 0" material="shader: flat; color: ${neon}; fog: false"></a-box>` : ''}
+    </a-entity>`);
+}
+
+// Targets
+const holder = $('#targets');
+for (let i = 0; i < TARGET_COUNT; i++) holder.appendChild(buildTarget());
+
+// Start console: mouse fallback (controller hits go through the blaster component)
+$('#startBtn').addEventListener('click', e => {
+  const c = e.detail && e.detail.cursorEl;
+  if (c && c.components['quest-shooter']) return;
+  startGame();
+});
+</script>
+</body>
+</html>
