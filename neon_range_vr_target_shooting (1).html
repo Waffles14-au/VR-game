@@ -1,0 +1,600 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Neon Range – VR Target Shooting</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
+<script>
+// ================= PROCEDURAL CANVAS TEXTURES =================
+const TEX = {};
+function makeTex(name, w, h, draw) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h); TEX[name] = c;
+}
+function hexPath(g, x, y, r) {
+  g.beginPath();
+  for (let i = 0; i < 6; i++) { const a = Math.PI / 3 * i; g[i ? 'lineTo' : 'moveTo'](x + r * Math.cos(a), y + r * Math.sin(a)); }
+  g.closePath();
+}
+const rnd = (a, b) => a + Math.random() * (b - a);
+const hash = (c, r, k) => { const v = Math.sin(c * 127.1 + r * 311.7 + k * 74.7) * 43758.5453; return v - Math.floor(v); };
+function prng(seed) {   // deterministic so colour + glow passes match exactly
+  return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+}
+
+// Metallic hex panels with rivets, wear and a few lit cells (tiles seamlessly)
+function drawFloor(g, w, h, glowOnly) {
+  g.fillStyle = glowOnly ? '#000' : '#05080d'; g.fillRect(0, 0, w, h);
+  const cols = 16, rows = 14, r = w / (cols * 1.5), hh = h / rows;
+  for (let col = -1; col <= cols + 1; col++) for (let row = -1; row <= rows + 1; row++) {
+    const wc = (col + cols) % cols, wr = (row + rows) % rows;
+    const x = col * r * 1.5, y = row * hh + (col % 2 ? hh / 2 : 0);
+    const lit = hash(wc, wr, 1) < 0.07, v = 16 + hash(wc, wr, 2) * 16;
+    if (glowOnly) {
+      if (lit) { hexPath(g, x, y, r - 12); g.fillStyle = 'rgba(0,200,255,0.35)'; g.fill();
+                 g.strokeStyle = '#00e5ff'; g.lineWidth = 3; g.stroke(); }
+      continue;
+    }
+    hexPath(g, x, y, r - 3);
+    const gr = g.createLinearGradient(x - r, y - r, x + r, y + r);
+    gr.addColorStop(0, `rgb(${v + 16},${v + 22},${v + 32})`); gr.addColorStop(1, `rgb(${v - 8},${v - 4},${v + 4})`);
+    g.fillStyle = gr; g.fill();
+    g.strokeStyle = '#2c3e56'; g.lineWidth = 3; g.stroke();
+    hexPath(g, x, y, r - 8); g.strokeStyle = 'rgba(0,0,0,0.55)'; g.lineWidth = 2; g.stroke();
+    if (lit) { hexPath(g, x, y, r - 12); g.fillStyle = 'rgba(0,200,255,0.18)'; g.fill(); }
+    for (let k = 0; k < 6; k += 2) {     // rivets
+      const a = Math.PI / 3 * k, rx = x + (r - 14) * Math.cos(a), ry = y + (r - 14) * Math.sin(a);
+      g.beginPath(); g.arc(rx, ry, 3.5, 0, 7); g.fillStyle = '#4d5b6e'; g.fill();
+      g.beginPath(); g.arc(rx - 1, ry - 1, 1.4, 0, 7); g.fillStyle = '#c3d0e0'; g.fill();
+    }
+  }
+  if (glowOnly) return;
+  for (let i = 0; i < 320; i++) {        // scratches
+    const x = rnd(0, w), y = rnd(0, h), a = rnd(0, 6.28), l = rnd(8, 70);
+    g.strokeStyle = `rgba(200,215,235,${rnd(0.03, 0.1)})`; g.lineWidth = rnd(0.5, 1.5);
+    g.beginPath(); g.moveTo(x, y); g.lineTo(x + Math.cos(a) * l, y + Math.sin(a) * l); g.stroke();
+  }
+  for (let i = 0; i < 36; i++) {         // grime
+    const x = rnd(0, w), y = rnd(0, h), rr = rnd(30, 130), gr = g.createRadialGradient(x, y, 0, x, y, rr);
+    gr.addColorStop(0, 'rgba(0,0,0,0.35)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = gr; g.fillRect(x - rr, y - rr, rr * 2, rr * 2);
+  }
+}
+makeTex('floor', 1024, 1024, (g, w, h) => drawFloor(g, w, h, false));
+makeTex('floorGlow', 1024, 1024, (g, w, h) => drawFloor(g, w, h, true));
+
+// Range walls: dark panels with neon circuit traces
+function drawCircuit(g, w, h, glowOnly) {
+  const R = prng(7);
+  g.fillStyle = glowOnly ? '#000' : '#0a0e15'; g.fillRect(0, 0, w, h);
+  if (!glowOnly) {
+    for (let y = 0; y < h; y += 256) { g.fillStyle = '#151c27'; g.fillRect(0, y, w, 3); g.fillStyle = '#03050a'; g.fillRect(0, y + 3, w, 2); }
+    for (let i = 0; i < 1500; i++) { g.fillStyle = `rgba(255,255,255,${Math.random() * 0.025})`; g.fillRect(rnd(0, w), rnd(0, h), rnd(2, 6), rnd(2, 6)); }
+  }
+  const step = 32, dirs = [[1, 0], [0, 1], [1, 1], [1, -1], [0, -1]];
+  for (let i = 0; i < 80; i++) {
+    const col = R() < 0.6 ? '#00e5ff' : '#ff2d75';
+    let x = Math.floor(R() * w / step) * step, y = Math.floor(R() * h / step) * step;
+    g.beginPath(); g.moveTo(x, y);
+    const segs = 4 + Math.floor(R() * 8);
+    for (let k = 0; k < segs; k++) { const d = dirs[Math.floor(R() * dirs.length)]; x += d[0] * step; y += d[1] * step; g.lineTo(x, y); }
+    g.strokeStyle = glowOnly ? col : 'rgba(40,70,90,0.9)'; g.lineWidth = glowOnly ? 3 : 5; g.stroke();
+    g.beginPath(); g.arc(x, y, 7, 0, 7);
+    g.strokeStyle = glowOnly ? col : '#2a3a4c'; g.lineWidth = 3; g.stroke();
+  }
+}
+makeTex('circuit', 1024, 1024, (g, w, h) => drawCircuit(g, w, h, false));
+makeTex('circuitGlow', 1024, 1024, (g, w, h) => drawCircuit(g, w, h, true));
+
+// Brushed gunmetal (colour) + matching roughness map for contrast
+makeTex('brushed', 1024, 1024, (g, w, h) => {
+  const gr = g.createLinearGradient(0, 0, w, h);
+  gr.addColorStop(0, '#2c323b'); gr.addColorStop(0.45, '#56606e'); gr.addColorStop(0.55, '#4a525e'); gr.addColorStop(1, '#262b33');
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 6000; i++) {
+    g.fillStyle = `rgba(${Math.random() < 0.5 ? '255,255,255' : '0,0,0'},${Math.random() * 0.07})`;
+    g.fillRect(rnd(0, w), rnd(0, h), rnd(40, 400), rnd(1, 2));
+  }
+  for (let y = 0; y < h; y += 256) { g.fillStyle = 'rgba(0,0,0,0.5)'; g.fillRect(0, y, w, 2); g.fillStyle = 'rgba(255,255,255,0.12)'; g.fillRect(0, y + 2, w, 1); }
+});
+makeTex('brushedRough', 1024, 1024, (g, w, h) => {
+  g.fillStyle = '#8c8c8c'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 6000; i++) {
+    const v = Math.floor(rnd(60, 220)); g.fillStyle = `rgba(${v},${v},${v},0.35)`;
+    g.fillRect(rnd(0, w), rnd(0, h), rnd(40, 400), rnd(1, 3));
+  }
+});
+// Carbon fibre weave with clear-coat sheen
+makeTex('carbon', 1024, 1024, (g, w, h) => {
+  const s = 32;
+  for (let y = 0; y < h; y += s) for (let x = 0; x < w; x += s) {
+    const vert = ((x + y) / s) % 2;
+    const gr = vert ? g.createLinearGradient(x, y, x + s, y) : g.createLinearGradient(x, y, x, y + s);
+    gr.addColorStop(0, '#0c0e12'); gr.addColorStop(0.5, '#353c46'); gr.addColorStop(1, '#0c0e12');
+    g.fillStyle = gr; g.fillRect(x, y, s, s);
+  }
+  const sh = g.createLinearGradient(0, 0, w, h);
+  sh.addColorStop(0, 'rgba(255,255,255,0)'); sh.addColorStop(0.5, 'rgba(255,255,255,0.08)'); sh.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = sh; g.fillRect(0, 0, w, h);
+});
+// Crisp bullseye + emissive ring glow
+const RINGS = [['#0e1014', 1], ['#d1121f', 0.95], ['#f7f5ef', 0.77], ['#d1121f', 0.59], ['#f7f5ef', 0.41], ['#ffb400', 0.23], ['#fff6c4', 0.1]];
+makeTex('bull', 1024, 1024, (g, w) => {
+  const c = w / 2;
+  RINGS.forEach(([col, f]) => { g.beginPath(); g.arc(c, c, c * f, 0, 7); g.fillStyle = col; g.fill(); });
+  g.strokeStyle = '#0e1014'; g.lineWidth = 6;
+  RINGS.slice(1).forEach(([, f]) => { g.beginPath(); g.arc(c, c, c * f, 0, 7); g.stroke(); });
+  g.strokeStyle = 'rgba(0,0,0,0.5)'; g.lineWidth = 3;
+  for (let a = 0; a < 4; a++) { g.beginPath(); g.moveTo(c, c); g.lineTo(c + Math.cos(a * Math.PI / 2) * c * 0.95, c + Math.sin(a * Math.PI / 2) * c * 0.95); g.stroke(); }
+});
+makeTex('bullGlow', 1024, 1024, (g, w) => {
+  const c = w / 2;
+  g.fillStyle = '#000'; g.fillRect(0, 0, w, w);
+  [[0.95, '#ff2d3b'], [0.59, '#ff5a3b'], [0.23, '#ffcc33']].forEach(([f, col]) => {
+    g.beginPath(); g.arc(c, c, c * f - 4, 0, 7); g.strokeStyle = col; g.lineWidth = 10; g.stroke(); });
+  const gr = g.createRadialGradient(c, c, 0, c, c, c * 0.23);
+  gr.addColorStop(0, '#fff3b0'); gr.addColorStop(0.6, '#ffb400'); gr.addColorStop(1, 'rgba(255,140,0,0)');
+  g.fillStyle = gr; g.beginPath(); g.arc(c, c, c * 0.23, 0, 7); g.fill();
+});
+// Sunset / cyberpunk sky with stars (equirectangular)
+makeTex('sky', 1024, 512, (g, w, h) => {
+  const gr = g.createLinearGradient(0, 0, 0, h);
+  [[0, '#03020a'], [0.28, '#160b38'], [0.42, '#5a1a6e'], [0.48, '#d9466f'], [0.5, '#ff8a4c'], [0.52, '#2a1030'], [1, '#040208']]
+    .forEach(([st, c]) => gr.addColorStop(st, c));
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 500; i++) {
+    const y = Math.pow(Math.random(), 1.6) * h * 0.4;
+    g.fillStyle = `rgba(255,255,255,${rnd(0.2, 0.9) * (1 - y / (h * 0.4))})`;
+    g.fillRect(rnd(0, w), y, rnd(0.6, 1.6), rnd(0.6, 1.6));
+  }
+});
+
+// Soft radial glow (halos, light pools)
+makeTex('halo', 256, 256, (g, w) => {
+  const gr = g.createRadialGradient(w / 2, w / 2, 0, w / 2, w / 2, w / 2);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.25, 'rgba(255,255,255,0.55)');
+  gr.addColorStop(0.6, 'rgba(255,255,255,0.12)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, w, w);
+});
+makeTex('glowdot', 64, 64, (g, w) => {
+  const gr = g.createRadialGradient(w / 2, w / 2, 0, w / 2, w / 2, w / 2);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.4, 'rgba(255,255,255,0.4)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, w, w);
+});
+// Retro-wave striped sun
+makeTex('sun', 1024, 1024, (g, w) => {
+  g.save(); g.beginPath(); g.arc(w / 2, w / 2, w / 2 - 4, 0, 7); g.clip();
+  const gr = g.createLinearGradient(0, 0, 0, w);
+  gr.addColorStop(0, '#fff06a'); gr.addColorStop(0.45, '#ff9a4d'); gr.addColorStop(0.7, '#ff3f8e'); gr.addColorStop(1, '#8a1fb0');
+  g.fillStyle = gr; g.fillRect(0, 0, w, w);
+  g.globalCompositeOperation = 'destination-out';
+  for (let i = 0; i < 9; i++) g.fillRect(0, w * 0.52 + i * w * 0.055, w, 6 + i * 5);
+  g.restore();
+});
+// Lit city windows
+makeTex('windows', 256, 512, (g, w, h) => {
+  g.fillStyle = '#07040f'; g.fillRect(0, 0, w, h);
+  const cols = 8, rows = 16, cw = w / cols, ch = h / rows, lit = ['#ffd27a', '#ffd27a', '#7ff6ff', '#ff9ad6'];
+  for (let c = 0; c < cols; c++) for (let r = 0; r < rows; r++) {
+    g.fillStyle = Math.random() < 0.32 ? lit[Math.floor(Math.random() * lit.length)] : '#120c24';
+    g.fillRect(c * cw + 5, r * ch + 5, cw - 10, ch - 9);
+  }
+});
+
+// ---- extra textures for the lobby props and polished guns ----
+makeTex('rug', 512, 512, (g, w) => {
+  const c = w / 2;
+  const gr = g.createRadialGradient(c, c, 20, c, c, c);
+  gr.addColorStop(0, '#3a2216'); gr.addColorStop(0.75, '#2b1810'); gr.addColorStop(0.92, '#4a291a'); gr.addColorStop(1, '#1a0e09');
+  g.fillStyle = gr; g.beginPath(); g.arc(c, c, c - 4, 0, Math.PI * 2); g.fill();
+  g.strokeStyle = 'rgba(255, 190, 110, 0.45)'; g.lineWidth = 5;
+  g.beginPath(); g.arc(c, c, c - 16, 0, Math.PI * 2); g.stroke();
+  g.strokeStyle = 'rgba(255, 130, 80, 0.25)'; g.lineWidth = 2;
+  g.beginPath(); g.arc(c, c, c - 34, 0, Math.PI * 2); g.stroke();
+});
+makeTex('wood', 512, 512, (g, w) => {
+  g.fillStyle = '#6a4630'; g.fillRect(0, 0, w, w);
+  for (let y = 0; y < w; y += 64) { g.fillStyle = '#2a190e'; g.fillRect(0, y, w, 3);
+    for (let i = 0; i < 40; i++) { g.fillStyle = `rgba(${Math.random() < 0.5 ? '255,220,170' : '30,15,5'},${Math.random() * 0.12})`; g.fillRect(rnd(0, w), y + rnd(2, 60), rnd(40, 240), 1.5); } }
+});
+makeTex('warmDeck', 512, 512, (g, w) => {
+  g.fillStyle = '#4e2f1d'; g.fillRect(0, 0, w, w);
+  for (let y = 0; y < w; y += 42) {
+    const shade = 68 + Math.floor(rnd(-8, 12));
+    g.fillStyle = `rgb(${shade + 18}, ${Math.floor(shade * 0.65)}, ${Math.floor(shade * 0.38)})`;
+    g.fillRect(0, y + 2, w, 38);
+    g.fillStyle = '#24130a'; g.fillRect(0, y, w, 3);
+    for (let i = 0; i < 35; i++) {
+      g.fillStyle = `rgba(${Math.random() < 0.5 ? '255,210,150' : '25,10,4'},0.09)`;
+      g.fillRect(rnd(0, w), y + rnd(4, 36), rnd(50, 220), 1.5);
+    }
+  }
+});
+makeTex('scales', 512, 512, (g, w) => {   // viper scales (light so the material tint shows)
+  g.fillStyle = '#222'; g.fillRect(0, 0, w, w);
+  const r = 16;
+  for (let row = 0; row < w / (r * 0.8) + 2; row++) for (let col = 0; col < w / (r * 2) + 2; col++) {
+    const x = col * r * 2 + (row % 2 ? r : 0), y = row * r * 0.8, v = Math.floor(rnd(150, 235));
+    const gr = g.createRadialGradient(x, y - 3, 2, x, y, r); gr.addColorStop(0, `rgb(${v},${v},${v})`); gr.addColorStop(1, '#3a3a3a');
+    g.fillStyle = gr; g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = '#111'; g.lineWidth = 1.5; g.stroke();
+  }
+});
+makeTex('engrave', 512, 512, (g, w) => {  // gold filigree (light base so the gold tint shows)
+  g.fillStyle = '#f4f4f4'; g.fillRect(0, 0, w, w);
+  g.strokeStyle = '#8a8a8a'; g.lineWidth = 2.5;
+  for (let x = 0; x < w; x += 64) for (let y = 0; y < w; y += 64) {
+    g.beginPath(); g.arc(x + 32, y + 32, 22, 0, 7); g.stroke();
+    g.beginPath(); g.arc(x + 32, y + 32, 10, 0, 7); g.stroke();
+    g.beginPath(); g.moveTo(x, y + 32); g.quadraticCurveTo(x + 32, y, x + 64, y + 32); g.quadraticCurveTo(x + 32, y + 64, x, y + 32); g.stroke();
+  }
+});
+makeTex('rubber', 256, 256, (g, w) => {
+  g.fillStyle = '#2b2b2f'; g.fillRect(0, 0, w, w);
+  g.strokeStyle = '#4a4a52'; g.lineWidth = 2;
+  for (let i = -w; i < w * 2; i += 16) { g.beginPath(); g.moveTo(i, 0); g.lineTo(i + w, w); g.stroke(); g.beginPath(); g.moveTo(i, w); g.lineTo(i + w, 0); g.stroke(); }
+});
+makeTex('gauge', 256, 64, (g, w, h) => {   // segmented energy gauge (white on black; tinted by material colour)
+  g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 14; i++) { g.fillStyle = i < 11 ? '#fff' : '#555'; g.fillRect(8 + i * 17, 12, 13, h - 24); }
+  g.strokeStyle = '#fff'; g.lineWidth = 2; g.strokeRect(3, 6, w - 6, h - 12);
+});
+function drawArcade(g, w, seed) {
+  const R = prng(seed); g.fillStyle = '#05060c'; g.fillRect(0, 0, w, w);
+  const pal = ['#00e5ff', '#ff2d75', '#ffd34d', '#39ff14', '#c070ff'];
+  for (let i = 0; i < 60; i++) { g.fillStyle = pal[Math.floor(R() * pal.length)]; g.fillRect(Math.floor(R() * 16) * 16, Math.floor(R() * 16) * 16, 16 * (1 + Math.floor(R() * 2)), 16); }
+  g.fillStyle = 'rgba(0,0,0,0.25)'; for (let y = 0; y < w; y += 4) g.fillRect(0, y, w, 1.5);
+}
+[11, 23, 37, 51, 67].forEach((sd, i) => makeTex('arcade' + i, 256, 256, (g, w) => drawArcade(g, w, sd)));
+
+// Shared GPU textures, one per (canvas, colour space, repeat)
+const TEXCACHE = {};
+function canvasTex(name, srgb, rx = 1, ry = 1) {
+  const k = `${name}|${srgb}|${rx}|${ry}`;
+  if (!TEXCACHE[k]) {
+    const t = new THREE.CanvasTexture(TEX[name]);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.repeat.set(rx, ry);
+    t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    t.anisotropy = 8;
+    TEXCACHE[k] = t;
+  }
+  return TEXCACHE[k];
+}
+
+// ctex="src: floor; repeat: 8 8; glow: floorGlow; glowIntensity: 1; bump: 0.5; rough: brushedRough"
+AFRAME.registerComponent('ctex', {
+  schema: {
+    src: { type: 'string' }, repeat: { type: 'vec2', default: { x: 1, y: 1 } },
+    glow: { type: 'string', default: '' }, glowIntensity: { type: 'number', default: 1 },
+    bump: { type: 'number', default: 0 }, rough: { type: 'string', default: '' }
+  },
+  init() {
+    this.apply = this.apply.bind(this);
+    this.el.addEventListener('object3dset', this.apply);
+    setTimeout(this.apply);
+  },
+  apply() {
+    const m = this.el.getObject3D('mesh');
+    if (!m || !m.material || this.applied === m) return;
+    this.applied = m;
+    const d = this.data, mat = m.material, rx = d.repeat.x, ry = d.repeat.y;
+    mat.map = canvasTex(d.src, true, rx, ry);
+    if (d.glow && mat.emissive) { mat.emissiveMap = canvasTex(d.glow, true, rx, ry); mat.emissive.set('#ffffff'); mat.emissiveIntensity = d.glowIntensity; }
+    if (d.bump && 'bumpMap' in mat) { mat.bumpMap = mat.map; mat.bumpScale = d.bump; }
+    if (d.rough && 'roughnessMap' in mat) mat.roughnessMap = canvasTex(d.rough, false, rx, ry);
+    mat.needsUpdate = true;
+  }
+});
+
+// ================= AUDIO =================
+let actx;
+function tone(freq, endFreq, dur, type, vol) {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    const o = actx.createOscillator(), g = actx.createGain(), t = actx.currentTime;
+    o.type = type; o.frequency.setValueAtTime(freq, t);
+    o.frequency.exponentialRampToValueAtTime(endFreq, t + dur);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g).connect(actx.destination); o.start(); o.stop(t + dur);
+  } catch (e) {}
+}
+const sfx = {
+  pew(skinId) {
+    if (skinId === 'dmr') { tone(1250, 75, 0.34, 'sawtooth', 0.18); tone(540, 52, 0.28, 'triangle', 0.14); tone(2400, 420, 0.14, 'sine', 0.08); }
+    else if (skinId === 'smg') { tone(2400, 360, 0.11, 'square', 0.12); tone(1400, 260, 0.09, 'sawtooth', 0.07); }
+    else if (skinId === 'shotgun') { tone(280, 42, 0.32, 'sawtooth', 0.2); tone(160, 34, 0.28, 'square', 0.14); }
+    else { tone(1600, 180, 0.18, 'sawtooth', 0.12); tone(900, 120, 0.12, 'square', 0.05); }
+  },
+  hit()     { tone(880, 1760, 0.12, 'triangle', 0.18); tone(1320, 2640, 0.1, 'sine', 0.08); },
+  bad()     { tone(220, 70, 0.35, 'square', 0.16); },
+  select()  { tone(660, 990, 0.1, 'sine', 0.14); },
+  dry()     { tone(180, 120, 0.05, 'square', 0.08); },
+  arm()     { tone(440, 660, 0.12, 'triangle', 0.12); },
+  pad()     { tone(523, 784, 0.18, 'triangle', 0.16); setTimeout(() => tone(784, 1175, 0.22, 'sine', 0.16), 110); },
+  start()   { tone(440, 880, 0.3, 'triangle', 0.15); },
+  levelup() { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => tone(f, f * 1.01, 0.28, 'triangle', 0.16), i * 110)); },
+  over()    { tone(330, 110, 0.7, 'sawtooth', 0.12); },
+  unlock()  { [784, 988, 1175, 1568, 1976].forEach((f, i) => setTimeout(() => tone(f, f * 1.02, 0.3, 'sine', 0.16), i * 90)); }
+};
+
+// ================= HAPTICS =================
+function buzz(el, strength, ms) {
+  const tc = el && el.components['tracked-controls'];
+  const gp = tc && tc.controller && tc.controller.gamepad;
+  if (!gp) return;
+  if (gp.hapticActuators && gp.hapticActuators[0]) gp.hapticActuators[0].pulse(strength, ms);
+  else if (gp.vibrationActuator) gp.vibrationActuator.playEffect('dual-rumble',
+    { duration: ms, strongMagnitude: strength, weakMagnitude: strength });
+}
+
+// ================= GAME MODES & LEVELS =================
+const MODES = {
+  classic:    { label: 'Classic Arcade',   desc: '3 levels: Rookie, Marksman, Cyber Ace.\nGold = +50, Regular = +20. Avoid red decoys!' },
+  timeattack: { label: 'Time Attack',      desc: '60 seconds of fast targets.\nGold = +50, Regular = +20. Chain hits!' },
+  quickdraw:  { label: 'Reflex Quickdraw', desc: 'Gets faster after every hit!\nGold = +50, Regular = +20. 3 lives.' },
+  cyberduel:  { label: 'Cyber Duel',       desc: 'Night City Mercs fight back!\nShoot them before they shoot you. 3 lives.' }
+};
+const LEVELS = [
+  { name: 'Rookie',    goal: 10, count: 4, motion: 'hover',  gold: 0,    hazard: 0,    speed: 1 },
+  { name: 'Marksman',  goal: 15, count: 5, motion: 'strafe', gold: 0.25, hazard: 0,    speed: 1 },
+  { name: 'Cyber Ace', goal: 20, count: 6, motion: 'eight',  gold: 0.15, hazard: 0.25, speed: 1.8 }
+];
+const LEVEL_SECONDS = 45, ATTACK_SECONDS = 60, QUICKDRAW_MS = 2500, TARGET_POOL = 6;
+const game = { mode: 'classic', running: false, timer: null, score: 0, time: 0, lives: 3,
+               level: 1, levelHits: 0, shots: 0, hits: 0, combo: 0, best: 0 };
+const $ = s => document.querySelector(s);
+
+// ---- Gun skins & career progress (saved in localStorage) ----
+// Original 5 guns unlock via Career Points / Classic Win; the 3 extreme apex weapons are Credit (CR) purchases!
+const SKINS = [
+  { id: 'standard', name: 'Cyber Standard',   cost: 0,     beam: '#00f0ff', flash: '#bff6ff' },
+  { id: 'viper',    name: 'Crimson Viper',    cost: 1800,  beam: '#ff2d3b', flash: '#ffb0b0' },
+  { id: 'gold',     name: 'Solar Gold',       cost: 5500,  beam: '#ffd34d', flash: '#fff1a8' },
+  { id: 'emerald',  name: 'Emerald Plasma',   cost: 14000, beam: '#39ff14', flash: '#c6ffb0' },
+  { id: 'void',     name: 'Void Hyperion',    cost: 30000, needWin: true, iri: true, beam: '#ff2dd4', flash: '#c070ff' },
+  { id: 'smg',      name: 'Hyper-Vortex X9',  creditCost: 650,  beam: '#38bdf8', flash: '#bae6fd' },
+  { id: 'shotgun',  name: 'Hellfire Quad-12', creditCost: 1350, beam: '#ff6a00', flash: '#ffd6a8' },
+  { id: 'dmr',      name: 'Omega Rail Mk-IV', creditCost: 2500, iri: true, beam: '#00f5d4', flash: '#ff2dd4' }
+];
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+};
+const prog = {
+  totalCareerScore: Number(store.get('totalCareerScore', 0)) || 0,
+  wins: Number(store.get('classicWins', 0)) || 0,           // Classic Arcade completions
+  skin: store.get('equippedSkin', 'standard'),
+  boughtSkins: store.get('boughtSkins', {}) || {}
+};
+const skinById = id => SKINS.find(s => s.id === id) || SKINS[0];
+const skinUnlocked = id => {
+  const s = skinById(id);
+  if (s.creditCost) return !!prog.boughtSkins[id];
+  return prog.totalCareerScore >= s.cost && (!s.needWin || prog.wins > 0);
+};
+if (!skinUnlocked(prog.skin)) prog.skin = 'standard';
+const currentSkin = () => skinById(prog.skin);
+const unlockedSet = () => new Set(SKINS.filter(s => skinUnlocked(s.id)).map(s => s.id));
+
+function announceUnlocks(before) {
+  SKINS.filter(s => skinUnlocked(s.id) && !before.has(s.id)).forEach((s, i) => setTimeout(() => {
+    sfx.unlock();
+    banner('NEW WEAPON UNLOCKED!', s.name, s.beam, '1.2 2.1 -2.6', 0.45);
+  }, i * 1300));
+  refreshArmory();
+}
+// Career points = base target value (no combo multiplier), so unlocks take real grinding
+function addCareer(pts) {
+  const before = unlockedSet();
+  prog.totalCareerScore += pts;
+  store.set('totalCareerScore', prog.totalCareerScore);
+  announceUnlocks(before);
+}
+function recordWin() {
+  const before = unlockedSet();
+  prog.wins++; store.set('classicWins', prog.wins);
+  announceUnlocks(before);
+}
+function equipSkin(id, shooterEl) {
+  const s = skinById(id);
+  if (!skinUnlocked(id)) {
+    if (s.creditCost && credits >= s.creditCost) {
+      credits -= s.creditCost;
+      store.set('credits', credits);
+      prog.boughtSkins[id] = true;
+      store.set('boughtSkins', prog.boughtSkins);
+      prog.skin = id;
+      store.set('equippedSkin', id);
+      const qs = $('#right-hand').components['quest-shooter'];
+      if (qs) qs.applySkin(currentSkin());
+      sfx.unlock();
+      buzz(shooterEl, 0.9, 140);
+      burst(new THREE.Vector3(0.95, 1.35, -0.45), false);
+      banner('APEX WEAPON UNLOCKED!', `${s.name} (-${s.creditCost} CR)`, s.beam, '0.9 2.2 -1.8', 0.48);
+      refreshArmory();
+      refreshWorkshop();
+      return;
+    }
+    sfx.bad(); buzz(shooterEl, 0.8, 120); return;
+  }
+  prog.skin = id; store.set('equippedSkin', id);
+  const qs = $('#right-hand').components['quest-shooter'];
+  if (qs) qs.applySkin(currentSkin());
+  sfx.select(); buzz(shooterEl, 0.5, 50);
+  refreshArmory();
+}
+function refreshArmory() {
+  const ct = $('#careerText');
+  if (!ct) return;
+  const next = SKINS.find(s => !s.creditCost && !skinUnlocked(s.id));
+  ct.setAttribute('value', `Career ${prog.totalCareerScore.toLocaleString()} pts  |  Credits: ${credits.toLocaleString()} CR` + (next
+    ? `  |  Next Pts: ${next.cost.toLocaleString()}${next.needWin && prog.totalCareerScore >= next.cost ? ' + win' : ''}` : ''));
+  SKINS.forEach(s => {
+    const st = $('#st-' + s.id), un = skinUnlocked(s.id), eq = s.id === prog.skin;
+    if (!st) return;
+    if (s.creditCost) {
+      st.setAttribute('value', !un ? `BUY ${s.creditCost.toLocaleString()} CR` : eq ? 'EQUIPPED' : 'EQUIP');
+      st.setAttribute('color', !un ? (credits >= s.creditCost ? '#39ff88' : '#ffd34d') : eq ? '#ff7fb0' : '#7ff6ff');
+    } else {
+      st.setAttribute('value', !un ? `LOCKED ${s.cost.toLocaleString()}${s.needWin ? '+WIN' : ''}` : eq ? 'EQUIPPED' : 'EQUIP');
+      st.setAttribute('color', !un ? '#8a93a3' : eq ? '#ff7fb0' : '#7ff6ff');
+    }
+  });
+  document.querySelectorAll('.skin-btn').forEach(b => b.components['holo-btn'] && b.components['holo-btn'].paint());
+  if (typeof refreshStats === 'function') refreshStats();
+}
+
+
+// ---- Credits & gun upgrades (rebalanced: rarer +5 CR drops, steep costs, Rapid Fire hardest) ----
+const UPGRADES = [
+  { id: 'scope',  name: 'Optical Scope',   costs: [75, 160, 320, 550],          desc: ['Right-Click / Grip: 2.6x zoom', '3.5x optical zoom', '4.4x zoom + slight assist', '5.5x zoom + wider assist'] },
+  { id: 'pierce', name: 'High-Caliber',    costs: [65, 140, 280, 480],          desc: ['+5 bonus pts per hit', 'Pierces 2 targets', '+10 bonus pts + pierce 2', 'Pierces 3 targets'] },
+  { id: 'combo',  name: 'Handling & Core', costs: [40, 90, 180, 320, 500],      desc: ['-25% recoil kick', 'Multiplier every 4 hits', '-50% recoil kick', 'Multiplier every 3 hits', 'Zero recoil + fast combo'] },
+  { id: 'rapid',  name: 'Rapid Fire',      costs: [150, 350, 700, 1200, 2000],  desc: ['Hold trigger: 2.5 shots/s', '3.4 shots/s', '4.4 shots/s', '5.5 shots/s', '6.8 shots/s (MAX)'] }
+];
+const upg = Object.assign({ scope: 0, rapid: 0, pierce: 0, combo: 0 }, store.get('upgrades', {}));
+let credits = Number(store.get('credits', 0)) || 0;
+const RAPID_RATE = [0, 2.5, 3.4, 4.4, 5.5, 6.8];
+const COMBO_STEP = [5, 5, 4, 4, 3, 3];
+const SCOPE_FOV = [75, 28, 21, 17, 13];
+const OBST = [];                       // furniture colliders in the lobby: [x1, x2, z1, z2]
+let isAiming = false;
+
+function setAiming(on) {
+  if (isAiming === on) return;
+  isAiming = on;
+  const ov = $('#scopeOverlay');
+  if (ov) ov.style.display = (on && inBooth()) ? 'flex' : 'none';
+  const zoomText = $('#scopeZoomLabel');
+  if (zoomText) {
+    const z = upg.scope > 0 ? (75 / SCOPE_FOV[Math.min(upg.scope, SCOPE_FOV.length - 1)]).toFixed(1) : '2.0';
+    zoomText.textContent = `${z}x OPTIC`;
+  }
+}
+
+function addCredits(n) { credits += n; store.set('credits', credits); refreshWorkshop(); refreshArmory(); }
+function buyUpgrade(id, shooterEl) {
+  const u = UPGRADES.find(x => x.id === id), lvl = upg[id];
+  if (lvl >= u.costs.length) { sfx.dry(); return; }
+  if (credits < u.costs[lvl]) { sfx.bad(); buzz(shooterEl, 0.8, 120); return; }
+  credits -= u.costs[lvl]; upg[id]++;
+  store.set('credits', credits); store.set('upgrades', upg);
+  sfx.unlock(); buzz(shooterEl, 0.8, 100);
+  banner('UPGRADED!', `${u.name} level ${upg[id]}`, '#39ff88', '-9 3.8 6.5', 0.5);
+  const qs = $('#right-hand').components['quest-shooter'];
+  if (qs) qs.applyUpgrades();
+  refreshWorkshop();
+}
+function refreshStats() {
+  const set = (id, v) => { const e = $(id); if (e) e.setAttribute('value', v); };
+  set('#fameCareer', `Career points: ${prog.totalCareerScore.toLocaleString()}`);
+  set('#fameWins', `Classic Arcade wins: ${prog.wins}`);
+  set('#fameSkin', `Equipped weapon: ${currentSkin().name}`);
+  set('#fameCredits', `Credits: ${credits.toLocaleString()}`);
+  set('#fameUpg', `Scope ${upg.scope}   Caliber ${upg.pierce}   Handling ${upg.combo}   Rapid ${upg.rapid}`);
+}
+function refreshWorkshop() {
+  const wc = $('#workCredits');
+  if (!wc) return;
+  wc.setAttribute('value', `Credits: ${credits.toLocaleString()}`);
+  UPGRADES.forEach(u => {
+    const lvl = upg[u.id], max = lvl >= u.costs.length;
+    $('#upg-lvl-' + u.id).setAttribute('value', `Lv ${lvl}/${u.costs.length}`);
+    $('#upg-desc-' + u.id).setAttribute('value', max ? `MAX: ${u.desc[lvl - 1]}` : `Next: ${u.desc[lvl]}`);
+    $('#upg-btn-' + u.id).setAttribute('value', max ? 'MAX' : `BUY ${u.costs[lvl]}`);
+  });
+  document.querySelectorAll('.upg-buy').forEach(b => b.components['holo-btn'] && b.components['holo-btn'].paint());
+  refreshStats();
+}
+
+const TARGET_ELS = [];
+const tms = () => TARGET_ELS.map(e => e.components['target-mover']).filter(Boolean);
+
+function quickdrawLimitMs() {
+  return Math.max(680, Math.round(QUICKDRAW_MS * Math.pow(0.92, game.hits)));
+}
+function cfg() {
+  if (game.mode === 'classic') return LEVELS[game.level - 1];
+  if (game.mode === 'timeattack') return { count: 6, motion: 'mix', gold: 0.15, hazard: 0, speed: 2.1 };
+  if (game.mode === 'cyberduel') return { count: Math.min(4, 2 + Math.floor(game.hits / 6)), motion: 'strafe', gold: 0.25, hazard: 0, speed: 1.1 + Math.min(1.0, game.hits * 0.03), merc: true };
+  return { count: 1, motion: 'hover', gold: 0.2, hazard: 0, speed: 1 + Math.min(1.4, game.hits * 0.06) };
+}
+const multiplier = () => Math.min(4, 1 + Math.floor(game.combo / COMBO_STEP[upg.combo]));
+
+// Tell every raycaster about shootables that just appeared or disappeared
+function refreshRays() {
+  ['#right-hand', '#mouseRay'].forEach(sel => {
+    const e = $(sel), rc = e && e.components.raycaster;
+    if (rc) rc.refreshObjects();
+  });
+}
+function setShootable(el, on) {
+  [el, ...el.querySelectorAll('.hit-part')].forEach(x => x.classList.toggle('shootable', on));
+}
+
+function updateHUD() {
+  const m = MODES[game.mode], acc = game.shots ? Math.round(100 * game.hits / game.shots) : 0;
+  let modeLine = m.label;
+  if (game.mode === 'classic') {
+    const L = LEVELS[game.level - 1];
+    modeLine += `   Level ${game.level}: ${L.name}   (${game.levelHits}/${L.goal})`;
+  } else if (game.mode === 'quickdraw' && game.running) {
+    modeLine += `   Window ${(quickdrawLimitMs() / 1000).toFixed(2)}s`;
+  } else if (game.mode === 'cyberduel' && game.running) {
+    modeLine += `   Mercs Defeated ${game.hits}`;
+  }
+  if (!game.running) modeLine += '   Ready';
+  if ($('#hudMode')) $('#hudMode').setAttribute('value', modeLine);
+  if ($('#hudScore')) $('#hudScore').setAttribute('value', `${game.score}`);
+  const livesMode = game.mode === 'quickdraw' || game.mode === 'cyberduel';
+  if ($('#hudTimeLabel')) $('#hudTimeLabel').setAttribute('value', livesMode ? 'Lives' : 'Time');
+  if ($('#hudTime')) {
+    $('#hudTime').setAttribute('value', livesMode ? `${game.lives} / 3` : `${game.running ? game.time : (game.mode === 'timeattack' ? ATTACK_SECONDS : LEVEL_SECONDS)}s`);
+    $('#hudTime').setAttribute('color', game.running && ((!livesMode && game.time <= 10) || (livesMode && game.lives === 1)) ? '#ff4d6d' : '#7ff6ff');
+  }
+  if ($('#hudCombo')) $('#hudCombo').setAttribute('value', `Combo x${game.combo}   Multiplier x${multiplier()}   Best x${game.best}   (Gold +50 | Reg +20)`);
+  if ($('#hudStats')) $('#hudStats').setAttribute('value', `Shots ${game.shots}   Hits ${game.hits}   Accuracy ${acc}%   Weapon: ${currentSkin().name}`);
+}
+
+function selectMode(mode, silent) {
+  game.mode = mode;
+  document.querySelectorAll('.mode-btn').forEach(b => b.components['holo-btn'] && b.components['holo-btn'].paint());
+  if ($('#modeDesc')) $('#modeDesc').setAttribute('value', MODES[mode].desc);
+  if (!silent) sfx.select();
+  updateHUD();
+}
+// ... existing code ... -->
+function refreshStats() {
+  const set = (id, v) => { const e = $(id); if (e) e.setAttribute('value', v); };
+  set('#fameCareer', `Career points: ${prog.totalCareerScore.toLocaleString()}`);
+  set('#fameWins', `Classic Arcade wins: ${prog.wins}`);
+  set('#fameSkin', `Equipped weapon: ${currentSkin().name}`);
+  set('#fameCredits', `Credits: ${credits.toLocaleString()}`);
+  set('#fameUpg', `Scope ${upg.scope}   Caliber ${upg.pierce}   Handling ${upg.combo}   Rapid ${upg.rapid}`);
+}
+function refreshWorkshop() {
+  const wc = $('#workCredits');
+  if (!wc) return;
+  wc.setAttribute('value', `Credits: ${credits.toLocaleString()}`);
+  UPGRADES.forEach(u => {
+    const lvl = upg[u.id], max = lvl >= u.costs.length;
+    if ($('#upg-lvl-' + u.id)) $('#upg-lvl-' + u.id).setAttribute('value', `Lv ${lvl}/${u.costs.length}`);
+    if ($('#upg-desc-' + u.id)) $('#upg-desc-' + u.id).setAttribute('value', max ? `MAX: ${u.desc[lvl - 1]}` : `Next: ${u.desc[lvl]}`);
+    if ($('#upg-btn-' + u.id)) $('#upg-btn-' + u.id).setAttribute('value', max ? 'MAX' : `BUY ${u.costs[lvl]}`);
+  });
+  document.querySelectorAll('.upg-buy').forEach(b => b.components['holo-btn'] && b.components['holo-btn'].paint());
+  refreshStats();
+}
+// ... existing code ... -->
+  <a-entity id="targets"></a-entity>
+</a-scene>
+
+<script>
+const $ = window.$ || (s => document.querySelector(s));
+// Neon perimeter pillars
+const pillars = $('#pillars');
+// ... existing code ... -->
